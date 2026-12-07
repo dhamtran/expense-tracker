@@ -78,20 +78,20 @@ if st.session_state.role is None:
             entered_pin = st.text_input("PIN", type="password", placeholder="Enter your PIN")
             submitted = st.form_submit_button("Unlock")
             if submitted:
-                try:
-                    admin_pin = str(st.secrets["ADMIN_PIN"])
-                    if entered_pin == admin_pin:
-                        st.session_state.role = "admin"
-                        st.session_state.user_info = {"name": "Admin", "sheet": 0}
-                        st.rerun()
-                    elif entered_pin in staff_directory:
-                        st.session_state.role = "staff"
-                        st.session_state.user_info = staff_directory[entered_pin]
-                        st.rerun()
-                    else:
-                        st.error("Incorrect PIN.")
-                except KeyError:
+                gsheets_sec = st.secrets.get("connections", {}).get("gsheets", {})
+                admin_pin = str(st.secrets.get("ADMIN_PIN") or gsheets_sec.get("ADMIN_PIN", ""))
+                if not admin_pin:
                     st.error("🚨 Missing ADMIN_PIN in Streamlit Secrets.")
+                elif entered_pin == admin_pin:
+                    st.session_state.role = "admin"
+                    st.session_state.user_info = {"name": "Admin", "sheet": 0}
+                    st.rerun()
+                elif entered_pin in staff_directory:
+                    st.session_state.role = "staff"
+                    st.session_state.user_info = staff_directory[entered_pin]
+                    st.rerun()
+                else:
+                    st.error("Incorrect PIN.")
     st.stop()
 
 is_admin = st.session_state.role == "admin"
@@ -396,7 +396,7 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                 st.error(f"Error processing: {e}")
 
     if staff_mode and "last_staff_batch" in st.session_state and st.session_state["last_staff_batch"]:
-        st.success("✅ Submitted for review:")
+        st.success("✅ Just submitted:")
         batch_df = pd.DataFrame(st.session_state["last_staff_batch"])[
             ["Date", "Merchant", "Original Currency", "Original Amount", "Category", "Payment Method", "Purpose/Notes"]
         ]
@@ -404,15 +404,82 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
 
 # 4. Role-Based Routing
 if not is_admin:
-    render_smartscan(target_sheet=current_user_sheet, staff_mode=True, staff_label=current_user_name)
+    # Staff View: SmartScan + Personal Claims Ledger (strictly isolated to current_user_sheet)
+    tab1, tab2 = st.tabs(["📷 SmartScan", f"🧾 {current_user_name}'s Ledger"])
+
+    with tab1:
+        render_smartscan(target_sheet=current_user_sheet, staff_mode=True, staff_label=current_user_name)
+
+    with tab2:
+        col_head, col_btn = st.columns([4, 1])
+        with col_head:
+            st.subheader(f"{current_user_name}'s Expense History")
+        with col_btn:
+            if st.button("🔄 Refresh Data", width="stretch"):
+                st.cache_data.clear()
+                st.rerun()
+
+        staff_df = load_ledger(current_user_sheet)
+
+        if staff_df.empty:
+            st.info("No receipts logged under your account yet.")
+        else:
+            amounts_sgd = pd.to_numeric(staff_df["Amount (SGD)"], errors="coerce").fillna(0.0)
+            total_logged = amounts_sgd.sum()
+
+            is_personal = staff_df["Payment Method"].astype(str).str.contains("Personal|Reimburse", case=False, na=False)
+            is_unpaid = ~staff_df["Status"].astype(str).str.contains("Reimbursed|Paid", case=False, na=False)
+            pending_reimburse = amounts_sgd[is_personal & is_unpaid].sum()
+
+            col1, col2, col3 = st.columns(3)
+            col1.markdown(f'<div class="metric-card"><div class="metric-label">Total Logged (SGD)</div><div class="metric-value">${total_logged:,.2f}</div></div>', unsafe_allow_html=True)
+            col2.markdown(f'<div class="metric-card"><div class="metric-label">Pending Reimbursement</div><div class="metric-value">${pending_reimburse:,.2f}</div></div>', unsafe_allow_html=True)
+            col3.markdown(f'<div class="metric-card"><div class="metric-label">Total Receipts</div><div class="metric-value">{len(staff_df)}</div></div>', unsafe_allow_html=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+            staff_df["Receipt Link"] = staff_df["Receipt Link"].fillna("").astype(str)
+            st.caption("💡 **Tip:** You can edit **Category**, **Payment Method**, or **Purpose/Notes** for unapproved items below. Approved/Reimbursed rows are locked.")
+
+            locked_cols = [
+                "Date", "Merchant", "Original Currency", "Original Amount",
+                "Exchange Rate", "Amount (SGD)", "GST Amt (SGD)", "GST Rate",
+                "Status", "Receipt Link"
+            ]
+
+            edited_staff_df = st.data_editor(
+                staff_df,
+                width="stretch",
+                hide_index=True,
+                num_rows="fixed",
+                disabled=locked_cols,
+                column_config={
+                    "Receipt Link": st.column_config.LinkColumn("Receipt Link", display_text="View Receipt 🔗")
+                }
+            )
+
+            if st.button("💾 Save Updates"):
+                # Protect rows already marked Approved/Reimbursed/Paid from edits
+                final_staff_df = staff_df.copy()
+                for idx in range(len(final_staff_df)):
+                    row_status = str(final_staff_df.loc[idx, "Status"])
+                    if not any(tag in row_status.lower() for tag in ["approved", "reimbursed", "paid"]):
+                        final_staff_df.loc[idx, "Category"] = edited_staff_df.loc[idx, "Category"]
+                        final_staff_df.loc[idx, "Payment Method"] = edited_staff_df.loc[idx, "Payment Method"]
+                        final_staff_df.loc[idx, "Purpose/Notes"] = edited_staff_df.loc[idx, "Purpose/Notes"]
+
+                conn.update(worksheet=current_user_sheet, data=final_staff_df)
+                st.toast("✅ Your claims have been updated!", icon="✅")
+                st.cache_data.clear()
+                st.rerun()
+
 else:
+    # Admin View: Full access to SmartScan (Tab 1) & Cloud Ledger (Tab 1 + all Staff Tabs)
     tab1, tab2 = st.tabs(["📷 SmartScan", "📊 Cloud Ledger"])
 
     with tab1:
         render_smartscan(target_sheet=0, staff_mode=False)
 
     with tab2:
-        # Build sheet selector dynamically from Main Ledger + all configured [staff_users]
         sheet_options = {"📒 Main Ledger (Tab 1)": 0}
         for info in staff_directory.values():
             label = f"🧾 {info['name']} Claims"
@@ -435,8 +502,8 @@ else:
         active_df = load_ledger(active_sheet)
 
         col1, col2, col3 = st.columns(3)
-        total_sgd = active_df["Amount (SGD)"].sum() if not active_df.empty else 0.0
-        gst_sgd = active_df["GST Amt (SGD)"].sum() if not active_df.empty else 0.0
+        total_sgd = pd.to_numeric(active_df["Amount (SGD)"], errors="coerce").fillna(0.0).sum() if not active_df.empty else 0.0
+        gst_sgd = pd.to_numeric(active_df["GST Amt (SGD)"], errors="coerce").fillna(0.0).sum() if not active_df.empty else 0.0
         
         col1.markdown(f'<div class="metric-card"><div class="metric-label">Total Spend (SGD)</div><div class="metric-value">${total_sgd:,.2f}</div></div>', unsafe_allow_html=True)
         col2.markdown(f'<div class="metric-card"><div class="metric-label">Claimable GST (SGD)</div><div class="metric-value">${gst_sgd:,.2f}</div></div>', unsafe_allow_html=True)
