@@ -36,15 +36,37 @@ COLUMNS = [
     "Category", "Payment Method", "Purpose/Notes", "Status", "Receipt Link"
 ]
 
+def get_staff_directory():
+    """Loads multi-user [staff_users] config from secrets (with legacy single-staff fallback)."""
+    directory = {}
+    raw_staff = st.secrets.get("staff_users", {})
+    for pin, info in raw_staff.items():
+        directory[str(pin)] = {
+            "name": str(info.get("name", "Staff")),
+            "sheet": info.get("sheet", 1)
+        }
+    if "STAFF_PIN" in st.secrets:
+        legacy_pin = str(st.secrets["STAFF_PIN"])
+        if legacy_pin not in directory:
+            directory[legacy_pin] = {
+                "name": str(st.secrets.get("STAFF_NAME", "Staff")),
+                "sheet": 1
+            }
+    return directory
+
 # Session State Initialization
 if "role" not in st.session_state:
     st.session_state.role = None
+if "user_info" not in st.session_state:
+    st.session_state.user_info = {}
 if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
 if "camera_key" not in st.session_state:
     st.session_state.camera_key = 0
 if "camera_receipts" not in st.session_state:
     st.session_state.camera_receipts = []
+
+staff_directory = get_staff_directory()
 
 # 2. PIN Gate Authentication
 if st.session_state.role is None:
@@ -58,21 +80,23 @@ if st.session_state.role is None:
             if submitted:
                 try:
                     admin_pin = str(st.secrets["ADMIN_PIN"])
-                    staff_pin = str(st.secrets["STAFF_PIN"])
                     if entered_pin == admin_pin:
                         st.session_state.role = "admin"
+                        st.session_state.user_info = {"name": "Admin", "sheet": 0}
                         st.rerun()
-                    elif entered_pin == staff_pin:
+                    elif entered_pin in staff_directory:
                         st.session_state.role = "staff"
+                        st.session_state.user_info = staff_directory[entered_pin]
                         st.rerun()
                     else:
                         st.error("Incorrect PIN.")
                 except KeyError:
-                    st.error("🚨 Missing ADMIN_PIN or STAFF_PIN in Streamlit Secrets.")
+                    st.error("🚨 Missing ADMIN_PIN in Streamlit Secrets.")
     st.stop()
 
 is_admin = st.session_state.role == "admin"
-staff_name = st.secrets.get("STAFF_NAME", "Staff")
+current_user_name = st.session_state.user_info.get("name", "Staff")
+current_user_sheet = st.session_state.user_info.get("sheet", 1)
 
 # Header Bar with Lock Button
 col_title, col_lock = st.columns([5, 1])
@@ -80,21 +104,23 @@ with col_title:
     if is_admin:
         st.title("🟢 MOWIN Expenses")
     else:
-        st.title(f"🟢 MOWIN Expenses — {staff_name}")
+        st.title(f"🟢 MOWIN Expenses — {current_user_name}")
 with col_lock:
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("🔒 Lock", width="stretch"):
         st.session_state.role = None
+        st.session_state.user_info = {}
         st.session_state.camera_receipts = []
+        st.session_state.pop("last_staff_batch", None)
         st.rerun()
 
 # 3. Permanent Cloud Storage Connection
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 @st.cache_data(ttl=5)
-def load_ledger(sheet_index=0):
+def load_ledger(sheet_target=0):
     try:
-        df = conn.read(worksheet=sheet_index, usecols=list(range(13)), ttl=5)
+        df = conn.read(worksheet=sheet_target, usecols=list(range(13)), ttl=5)
         df = df.dropna(how="all")
         if df.empty and list(df.columns) != COLUMNS:
             return pd.DataFrame(columns=COLUMNS)
@@ -197,10 +223,9 @@ class ReceiptSchema(BaseModel):
     Purpose_Notes: str
     Status: str
 
-def render_smartscan(target_sheet_idx, staff_mode=False):
+def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
     st.subheader("Upload or Snap Receipts")
     
-    # Staff-specific quick tags so reimbursement vs company card is crystal clear
     paid_via = None
     staff_note = ""
     if staff_mode:
@@ -248,7 +273,7 @@ def render_smartscan(target_sheet_idx, staff_mode=False):
             try:
                 api_key = st.secrets["GEMINI_API_KEY"]
                 client = genai.Client(api_key=api_key)
-                target_df = load_ledger(target_sheet_idx)
+                target_df = load_ledger(target_sheet)
                 
                 new_rows = []
                 duplicates_found = 0
@@ -299,7 +324,7 @@ def render_smartscan(target_sheet_idx, staff_mode=False):
                                 
                                 ai_notes = raw_pydantic_data.get("Purpose_Notes", "")
                                 if staff_mode:
-                                    note_parts = [f"[{staff_name}]"]
+                                    note_parts = [f"[{staff_label}]"]
                                     if staff_note.strip():
                                         note_parts.append(staff_note.strip())
                                     if ai_notes:
@@ -350,7 +375,7 @@ def render_smartscan(target_sheet_idx, staff_mode=False):
                 if new_rows:
                     new_data_df = pd.DataFrame(new_rows)
                     updated_df = pd.concat([target_df, new_data_df], ignore_index=True)
-                    conn.update(worksheet=target_sheet_idx, data=updated_df)
+                    conn.update(worksheet=target_sheet, data=updated_df)
                     
                     st.session_state.uploader_key += 1
                     st.session_state.camera_receipts = []
@@ -370,7 +395,6 @@ def render_smartscan(target_sheet_idx, staff_mode=False):
             except Exception as e:
                 st.error(f"Error processing: {e}")
 
-    # Show only the batch she just submitted so she can confirm it worked without seeing the full ledger
     if staff_mode and "last_staff_batch" in st.session_state and st.session_state["last_staff_batch"]:
         st.success("✅ Submitted for review:")
         batch_df = pd.DataFrame(st.session_state["last_staff_batch"])[
@@ -380,21 +404,25 @@ def render_smartscan(target_sheet_idx, staff_mode=False):
 
 # 4. Role-Based Routing
 if not is_admin:
-    # Staff View: SmartScan only, writes strictly to Tab 2 (worksheet=1)
-    render_smartscan(target_sheet_idx=1, staff_mode=True)
+    render_smartscan(target_sheet=current_user_sheet, staff_mode=True, staff_label=current_user_name)
 else:
-    # Admin View: Full access to SmartScan (writes to Tab 1) & Cloud Ledger (views Tab 1 or Tab 2)
     tab1, tab2 = st.tabs(["📷 SmartScan", "📊 Cloud Ledger"])
 
     with tab1:
-        render_smartscan(target_sheet_idx=0, staff_mode=False)
+        render_smartscan(target_sheet=0, staff_mode=False)
 
     with tab2:
+        # Build sheet selector dynamically from Main Ledger + all configured [staff_users]
+        sheet_options = {"📒 Main Ledger (Tab 1)": 0}
+        for info in staff_directory.values():
+            label = f"🧾 {info['name']} Claims"
+            sheet_options[label] = info["sheet"]
+
         col_switch, col_btn = st.columns([4, 1])
         with col_switch:
             ledger_choice = st.radio(
                 "Active Sheet",
-                ["📒 Main Ledger (Tab 1)", f"🧾 {staff_name} Claims (Tab 2)"],
+                list(sheet_options.keys()),
                 horizontal=True,
                 label_visibility="collapsed"
             )
@@ -403,8 +431,8 @@ else:
                 st.cache_data.clear()
                 st.rerun()
 
-        active_sheet_idx = 0 if ledger_choice.startswith("📒") else 1
-        active_df = load_ledger(active_sheet_idx)
+        active_sheet = sheet_options[ledger_choice]
+        active_df = load_ledger(active_sheet)
 
         col1, col2, col3 = st.columns(3)
         total_sgd = active_df["Amount (SGD)"].sum() if not active_df.empty else 0.0
@@ -433,7 +461,7 @@ else:
             )
             
             if st.button("💾 Save Ledger Changes to Cloud"):
-                conn.update(worksheet=active_sheet_idx, data=edited_ledger)
+                conn.update(worksheet=active_sheet, data=edited_ledger)
                 st.toast("✅ Master Google Sheet updated!", icon="✅")
                 st.cache_data.clear()
                 st.rerun()
