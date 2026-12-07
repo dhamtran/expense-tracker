@@ -30,8 +30,15 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🟢 MOWIN Expenses")
+COLUMNS = [
+    "Date", "Merchant", "Original Currency", "Original Amount", 
+    "Exchange Rate", "Amount (SGD)", "GST Amt (SGD)", "GST Rate", 
+    "Category", "Payment Method", "Purpose/Notes", "Status", "Receipt Link"
+]
 
+# Session State Initialization
+if "role" not in st.session_state:
+    st.session_state.role = None
 if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
 if "camera_key" not in st.session_state:
@@ -39,28 +46,65 @@ if "camera_key" not in st.session_state:
 if "camera_receipts" not in st.session_state:
     st.session_state.camera_receipts = []
 
-# 2. Permanent Cloud Storage Connection
+# 2. PIN Gate Authentication
+if st.session_state.role is None:
+    st.title("🟢 MOWIN Expenses")
+    col_spacer1, col_login, col_spacer2 = st.columns([1, 1.2, 1])
+    with col_login:
+        st.subheader("Enter Access PIN")
+        with st.form("pin_form"):
+            entered_pin = st.text_input("PIN", type="password", placeholder="Enter your PIN")
+            submitted = st.form_submit_button("Unlock")
+            if submitted:
+                try:
+                    admin_pin = str(st.secrets["ADMIN_PIN"])
+                    staff_pin = str(st.secrets["STAFF_PIN"])
+                    if entered_pin == admin_pin:
+                        st.session_state.role = "admin"
+                        st.rerun()
+                    elif entered_pin == staff_pin:
+                        st.session_state.role = "staff"
+                        st.rerun()
+                    else:
+                        st.error("Incorrect PIN.")
+                except KeyError:
+                    st.error("🚨 Missing ADMIN_PIN or STAFF_PIN in Streamlit Secrets.")
+    st.stop()
+
+is_admin = st.session_state.role == "admin"
+staff_name = st.secrets.get("STAFF_NAME", "Staff")
+
+# Header Bar with Lock Button
+col_title, col_lock = st.columns([5, 1])
+with col_title:
+    if is_admin:
+        st.title("🟢 MOWIN Expenses")
+    else:
+        st.title(f"🟢 MOWIN Expenses — {staff_name}")
+with col_lock:
+    st.markdown("<br>", unsafe_allow_html=True)
+    if st.button("🔒 Lock", width="stretch"):
+        st.session_state.role = None
+        st.session_state.camera_receipts = []
+        st.rerun()
+
+# 3. Permanent Cloud Storage Connection
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-@st.cache_data(ttl=5) 
-def load_ledger():
+@st.cache_data(ttl=5)
+def load_ledger(sheet_index=0):
     try:
-        df = conn.read(worksheet=0, usecols=list(range(13)), ttl=5)
+        df = conn.read(worksheet=sheet_index, usecols=list(range(13)), ttl=5)
         df = df.dropna(how="all")
+        if df.empty and list(df.columns) != COLUMNS:
+            return pd.DataFrame(columns=COLUMNS)
         if "Receipt Link" not in df.columns:
             df["Receipt Link"] = ""
         df["Receipt Link"] = df["Receipt Link"].fillna("").astype(str)
         return df
     except Exception:
-        return pd.DataFrame(columns=[
-            "Date", "Merchant", "Original Currency", "Original Amount", 
-            "Exchange Rate", "Amount (SGD)", "GST Amt (SGD)", "GST Rate", 
-            "Category", "Payment Method", "Purpose/Notes", "Status", "Receipt Link"
-        ])
+        return pd.DataFrame(columns=COLUMNS)
 
-ledger_df = load_ledger()
-
-# FIX: Robust Image Compressor with Pointer Reset
 def compress_file(file_obj):
     if hasattr(file_obj, "seek"):
         file_obj.seek(0)
@@ -75,7 +119,7 @@ def compress_file(file_obj):
     if mime_type.startswith("image/"):
         try:
             img = Image.open(io.BytesIO(file_bytes))
-            img = ImageOps.exif_transpose(img) # Corrects mobile phone rotation
+            img = ImageOps.exif_transpose(img)
             img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             if img.mode != "RGB":
                 img = img.convert("RGB")
@@ -87,7 +131,6 @@ def compress_file(file_obj):
             
     return file_bytes, mime_type, filename
 
-# Google Drive Upload Engine (Bypasses Quota via Apps Script)
 def upload_to_drive(file_bytes, filename, mime_type):
     try:
         script_url = st.secrets["APPS_SCRIPT_URL"]
@@ -140,7 +183,6 @@ def is_duplicate_record(new_item, existing_df, current_batch):
 
     return False
 
-# Foolproof Pydantic Schema
 class ReceiptSchema(BaseModel):
     Date: str
     Merchant: str
@@ -155,13 +197,27 @@ class ReceiptSchema(BaseModel):
     Purpose_Notes: str
     Status: str
 
-# 3. Tabbed Interface
-tab1, tab2 = st.tabs(["📷 SmartScan", "📊 Cloud Ledger"])
-
-with tab1:
+def render_smartscan(target_sheet_idx, staff_mode=False):
     st.subheader("Upload or Snap Receipts")
-    col_up, col_cam = st.columns(2)
     
+    # Staff-specific quick tags so reimbursement vs company card is crystal clear
+    paid_via = None
+    staff_note = ""
+    if staff_mode:
+        col_pay, col_note = st.columns([1, 1.5])
+        with col_pay:
+            paid_via = st.radio(
+                "Payment Type",
+                ["Personal (To Reimburse)", "Company Card"],
+                horizontal=True
+            )
+        with col_note:
+            staff_note = st.text_input(
+                "Event / Purpose Note (Optional)",
+                placeholder="e.g., Grab to client meeting, event props"
+            )
+
+    col_up, col_cam = st.columns(2)
     with col_up:
         uploaded_files = st.file_uploader(
             "Drag & drop files here", 
@@ -192,6 +248,7 @@ with tab1:
             try:
                 api_key = st.secrets["GEMINI_API_KEY"]
                 client = genai.Client(api_key=api_key)
+                target_df = load_ledger(target_sheet_idx)
                 
                 new_rows = []
                 duplicates_found = 0
@@ -199,7 +256,6 @@ with tab1:
                 for file_obj in all_files:
                     comp_bytes, comp_mime, comp_name = compress_file(file_obj)
                     
-                    # FIX: Explicit check to prevent 0-byte API crash
                     if not comp_bytes:
                         st.error(f"⚠️ Could not read image data for {comp_name}. Please re-upload or retake the photo.")
                         continue
@@ -241,7 +297,21 @@ with tab1:
                                 
                                 raw_pydantic_data = json.loads(response.text)
                                 
-                                # Remap Pydantic outputs exactly to your Master Google Sheet Column Headers
+                                ai_notes = raw_pydantic_data.get("Purpose_Notes", "")
+                                if staff_mode:
+                                    note_parts = [f"[{staff_name}]"]
+                                    if staff_note.strip():
+                                        note_parts.append(staff_note.strip())
+                                    if ai_notes:
+                                        note_parts.append(ai_notes)
+                                    final_notes = " - ".join(note_parts)
+                                    final_payment = paid_via
+                                    final_status = "Pending Review"
+                                else:
+                                    final_notes = ai_notes
+                                    final_payment = raw_pydantic_data.get("Payment_Method", "")
+                                    final_status = raw_pydantic_data.get("Status", "Unreviewed")
+                                
                                 extracted_data = {
                                     "Date": raw_pydantic_data.get("Date", ""),
                                     "Merchant": raw_pydantic_data.get("Merchant", ""),
@@ -252,13 +322,13 @@ with tab1:
                                     "GST Amt (SGD)": raw_pydantic_data.get("GST_Amt_SGD", 0.0),
                                     "GST Rate": raw_pydantic_data.get("GST_Rate", ""),
                                     "Category": raw_pydantic_data.get("Category", ""),
-                                    "Payment Method": raw_pydantic_data.get("Payment_Method", ""),
-                                    "Purpose/Notes": raw_pydantic_data.get("Purpose_Notes", ""),
-                                    "Status": raw_pydantic_data.get("Status", "Unreviewed"),
+                                    "Payment Method": final_payment,
+                                    "Purpose/Notes": final_notes,
+                                    "Status": final_status,
                                     "Receipt Link": drive_link
                                 }
                                 
-                                if is_duplicate_record(extracted_data, ledger_df, new_rows):
+                                if is_duplicate_record(extracted_data, target_df, new_rows):
                                     extracted_data["Status"] = "Potential Duplicate"
                                     duplicates_found += 1
                                 
@@ -279,17 +349,20 @@ with tab1:
                 
                 if new_rows:
                     new_data_df = pd.DataFrame(new_rows)
-                    updated_df = pd.concat([ledger_df, new_data_df], ignore_index=True)
-                    conn.update(worksheet=0, data=updated_df)
-                    
-                    if duplicates_found > 0:
-                        st.toast(f"⚠️ Saved! {duplicates_found} potential duplicate(s) flagged.", icon="⚠️")
-                    else:
-                        st.toast("✅ Successfully synced to your Master Google Sheet & Drive!", icon="✅")
+                    updated_df = pd.concat([target_df, new_data_df], ignore_index=True)
+                    conn.update(worksheet=target_sheet_idx, data=updated_df)
                     
                     st.session_state.uploader_key += 1
                     st.session_state.camera_receipts = []
                     st.cache_data.clear()
+                    
+                    if staff_mode:
+                        st.session_state["last_staff_batch"] = new_rows
+                    
+                    if duplicates_found > 0:
+                        st.toast(f"⚠️ Saved! {duplicates_found} potential duplicate(s) flagged.", icon="⚠️")
+                    else:
+                        st.toast("✅ Successfully synced to Cloud!", icon="✅")
                     st.rerun()
 
             except KeyError:
@@ -297,41 +370,70 @@ with tab1:
             except Exception as e:
                 st.error(f"Error processing: {e}")
 
-with tab2:
-    col_empty, col_btn = st.columns([4, 1])
-    with col_btn:
-        if st.button("🔄 Refresh Data", width="stretch"):
-            st.cache_data.clear()
-            st.rerun()
+    # Show only the batch she just submitted so she can confirm it worked without seeing the full ledger
+    if staff_mode and "last_staff_batch" in st.session_state and st.session_state["last_staff_batch"]:
+        st.success("✅ Submitted for review:")
+        batch_df = pd.DataFrame(st.session_state["last_staff_batch"])[
+            ["Date", "Merchant", "Original Currency", "Original Amount", "Category", "Payment Method", "Purpose/Notes"]
+        ]
+        st.dataframe(batch_df, width="stretch", hide_index=True)
 
-    col1, col2, col3 = st.columns(3)
-    total_sgd = ledger_df["Amount (SGD)"].sum() if not ledger_df.empty else 0.0
-    gst_sgd = ledger_df["GST Amt (SGD)"].sum() if not ledger_df.empty else 0.0
-    
-    col1.markdown(f'<div class="metric-card"><div class="metric-label">Total Spend (SGD)</div><div class="metric-value">${total_sgd:,.2f}</div></div>', unsafe_allow_html=True)
-    col2.markdown(f'<div class="metric-card"><div class="metric-label">Claimable GST (SGD)</div><div class="metric-value">${gst_sgd:,.2f}</div></div>', unsafe_allow_html=True)
-    col3.markdown(f'<div class="metric-card"><div class="metric-label">Total Receipts</div><div class="metric-value">{len(ledger_df)}</div></div>', unsafe_allow_html=True)
-    
-    st.markdown("<br>", unsafe_allow_html=True)
-    
-    if ledger_df.empty:
-        st.info("No records found in your Google Sheet yet.")
-    else:
-        ledger_df["Receipt Link"] = ledger_df["Receipt Link"].fillna("").astype(str)
-        st.caption("💡 **Tip:** Edit cells directly. To delete a row, check the box on the left and click the 'Trash' icon on the top right.")
+# 4. Role-Based Routing
+if not is_admin:
+    # Staff View: SmartScan only, writes strictly to Tab 2 (worksheet=1)
+    render_smartscan(target_sheet_idx=1, staff_mode=True)
+else:
+    # Admin View: Full access to SmartScan (writes to Tab 1) & Cloud Ledger (views Tab 1 or Tab 2)
+    tab1, tab2 = st.tabs(["📷 SmartScan", "📊 Cloud Ledger"])
+
+    with tab1:
+        render_smartscan(target_sheet_idx=0, staff_mode=False)
+
+    with tab2:
+        col_switch, col_btn = st.columns([4, 1])
+        with col_switch:
+            ledger_choice = st.radio(
+                "Active Sheet",
+                ["📒 Main Ledger (Tab 1)", f"🧾 {staff_name} Claims (Tab 2)"],
+                horizontal=True,
+                label_visibility="collapsed"
+            )
+        with col_btn:
+            if st.button("🔄 Refresh Data", width="stretch"):
+                st.cache_data.clear()
+                st.rerun()
+
+        active_sheet_idx = 0 if ledger_choice.startswith("📒") else 1
+        active_df = load_ledger(active_sheet_idx)
+
+        col1, col2, col3 = st.columns(3)
+        total_sgd = active_df["Amount (SGD)"].sum() if not active_df.empty else 0.0
+        gst_sgd = active_df["GST Amt (SGD)"].sum() if not active_df.empty else 0.0
         
-        edited_ledger = st.data_editor(
-            ledger_df, 
-            width="stretch", 
-            hide_index=True, 
-            num_rows="dynamic",
-            column_config={
-                "Receipt Link": st.column_config.LinkColumn("Receipt Link", display_text="View Receipt 🔗")
-            }
-        )
+        col1.markdown(f'<div class="metric-card"><div class="metric-label">Total Spend (SGD)</div><div class="metric-value">${total_sgd:,.2f}</div></div>', unsafe_allow_html=True)
+        col2.markdown(f'<div class="metric-card"><div class="metric-label">Claimable GST (SGD)</div><div class="metric-value">${gst_sgd:,.2f}</div></div>', unsafe_allow_html=True)
+        col3.markdown(f'<div class="metric-card"><div class="metric-label">Total Receipts</div><div class="metric-value">{len(active_df)}</div></div>', unsafe_allow_html=True)
         
-        if st.button("💾 Save Ledger Changes to Cloud"):
-            conn.update(worksheet=0, data=edited_ledger)
-            st.toast("✅ Master Google Sheet updated!", icon="✅")
-            st.cache_data.clear()
-            st.rerun()
+        st.markdown("<br>", unsafe_allow_html=True)
+        
+        if active_df.empty:
+            st.info("No records found in this tab yet.")
+        else:
+            active_df["Receipt Link"] = active_df["Receipt Link"].fillna("").astype(str)
+            st.caption("💡 **Tip:** Edit cells directly. To delete a row, check the box on the left and click the 'Trash' icon on the top right.")
+            
+            edited_ledger = st.data_editor(
+                active_df, 
+                width="stretch", 
+                hide_index=True, 
+                num_rows="dynamic",
+                column_config={
+                    "Receipt Link": st.column_config.LinkColumn("Receipt Link", display_text="View Receipt 🔗")
+                }
+            )
+            
+            if st.button("💾 Save Ledger Changes to Cloud"):
+                conn.update(worksheet=active_sheet_idx, data=edited_ledger)
+                st.toast("✅ Master Google Sheet updated!", icon="✅")
+                st.cache_data.clear()
+                st.rerun()
