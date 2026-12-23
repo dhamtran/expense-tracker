@@ -1,5 +1,7 @@
 import base64
+import hashlib
 import os
+import uuid
 import requests
 import json
 import time
@@ -10,6 +12,7 @@ from PIL import Image, ImageOps
 from google import genai
 from google.genai import types
 from streamlit_gsheets import GSheetsConnection
+from streamlit_js_eval import streamlit_js_eval
 from pydantic import BaseModel
 
 # 1. UI Configuration
@@ -64,11 +67,90 @@ if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
 if "batch_report" not in st.session_state:
     st.session_state.batch_report = ""
+if "upload_queue" not in st.session_state:
+    st.session_state.upload_queue = []
+if "queue_notice" not in st.session_state:
+    st.session_state.queue_notice = ""
 
 staff_directory = get_staff_directory()
 
+DEVICE_UNLOCK_KEY = "mowin_device_unlock_v1"
+
+
+def build_pin_catalogue():
+    """Every PIN the app accepts, mapped to the role and identity it unlocks."""
+    gsheets_sec = st.secrets.get("connections", {}).get("gsheets", {})
+    admin_pin = str(st.secrets.get("ADMIN_PIN") or gsheets_sec.get("ADMIN_PIN", "") or "")
+    catalogue = {}
+    if admin_pin:
+        catalogue[admin_pin] = ("admin", {"name": "Admin", "sheet": 0})
+    for pin, info in staff_directory.items():
+        catalogue.setdefault(pin, ("staff", info))
+    return catalogue, admin_pin
+
+
+def device_unlock_token(pin):
+    """What the phone keeps: a one-way token, never the PIN itself."""
+    return hashlib.sha256(f"mowin-expenses-v1::{pin}".encode("utf-8")).hexdigest()
+
+
+def read_saved_device_token():
+    """(ready, token) from this device's local storage.
+
+    ready stays False until the browser has answered, so an unanswered probe is
+    never mistaken for a device that has never unlocked.
+    """
+    raw = streamlit_js_eval(
+        js_expressions=(
+            "(() => { try { const v = window.localStorage.getItem('" + DEVICE_UNLOCK_KEY + "');"
+            " return JSON.stringify({ready: true, token: v}); }"
+            " catch (e) { return JSON.stringify({ready: true, token: null}); } })()"
+        ),
+        key="mowin_device_unlock_read",
+    )
+    if raw is None:
+        return False, ""
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return True, ""
+    return True, str(payload.get("token") or "")
+
+
+def write_device_token(token):
+    """Save this device's unlock token, or forget it when token is "".
+
+    Rendered as an invisible element so the browser runs the script.
+    """
+    st.session_state.device_write_nonce = st.session_state.get("device_write_nonce", 0) + 1
+    expression = (
+        f"window.localStorage.setItem('{DEVICE_UNLOCK_KEY}', '{token}')" if token
+        else f"window.localStorage.removeItem('{DEVICE_UNLOCK_KEY}')"
+    )
+    streamlit_js_eval(
+        js_expressions=expression,
+        key=f"mowin_device_unlock_write_{st.session_state.device_write_nonce}",
+    )
+
+
+# A token write queued by the last click is rendered here, so it reaches the browser.
+if "pending_device_token" in st.session_state:
+    write_device_token(st.session_state.pop("pending_device_token"))
+
 # 2. PIN Gate Authentication
 if st.session_state.role is None:
+    pin_catalogue, admin_pin = build_pin_catalogue()
+
+    # A device that unlocked before opens straight away; a new device still gets the PIN gate.
+    if not st.session_state.get("device_locked_here"):
+        token_ready, saved_token = read_saved_device_token()
+        if token_ready and saved_token:
+            for candidate_pin, (candidate_role, candidate_info) in pin_catalogue.items():
+                if device_unlock_token(candidate_pin) == saved_token:
+                    st.session_state.role = candidate_role
+                    st.session_state.user_info = candidate_info
+                    st.rerun()
+
     st.title("🟢 MOWIN Expenses")
     col_spacer1, col_login, col_spacer2 = st.columns([1, 1.2, 1])
     with col_login:
@@ -77,20 +159,18 @@ if st.session_state.role is None:
             entered_pin = st.text_input("PIN", type="password", placeholder="Enter your PIN")
             submitted = st.form_submit_button("Unlock")
             if submitted:
-                gsheets_sec = st.secrets.get("connections", {}).get("gsheets", {})
-                admin_pin = str(st.secrets.get("ADMIN_PIN") or gsheets_sec.get("ADMIN_PIN", ""))
                 if not admin_pin:
                     st.error("🚨 Missing ADMIN_PIN in Streamlit Secrets.")
-                elif entered_pin == admin_pin:
-                    st.session_state.role = "admin"
-                    st.session_state.user_info = {"name": "Admin", "sheet": 0}
-                    st.rerun()
-                elif entered_pin in staff_directory:
-                    st.session_state.role = "staff"
-                    st.session_state.user_info = staff_directory[entered_pin]
+                elif entered_pin in pin_catalogue:
+                    role, info = pin_catalogue[entered_pin]
+                    st.session_state.role = role
+                    st.session_state.user_info = info
+                    st.session_state.device_locked_here = False
+                    st.session_state.pending_device_token = device_unlock_token(str(entered_pin))
                     st.rerun()
                 else:
                     st.error("Incorrect PIN.")
+        st.caption("This phone stays unlocked after the first PIN. Tap 🔒 Lock to make it ask again.")
     st.stop()
 
 is_admin = st.session_state.role == "admin"
@@ -107,9 +187,13 @@ with col_title:
 with col_lock:
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("🔒 Lock", width="stretch"):
+        st.session_state.pending_device_token = ""   # forget this device
+        st.session_state.device_locked_here = True
         st.session_state.role = None
         st.session_state.user_info = {}
         st.session_state.batch_report = ""
+        st.session_state.upload_queue = []
+        st.session_state.queue_notice = ""
         st.session_state.pop("last_staff_batch", None)
         st.rerun()
 
@@ -182,6 +266,70 @@ def compress_file(file_obj):
     return file_bytes, mime_type, filename
 
 
+MAX_QUEUE_FILES = 40              # room for a month of receipts, small enough to hold in memory
+
+
+class QueuedReceipt(io.BytesIO):
+    """A receipt held in the upload queue, shaped like a Streamlit UploadedFile."""
+
+    def __init__(self, data, name, mime_type):
+        super().__init__(data)
+        self.name = name
+        self.type = mime_type
+        self.size = len(data)
+
+
+def read_uploaded_bytes(file_obj):
+    """Return the raw bytes of an uploaded file without disturbing later reads."""
+    try:
+        if hasattr(file_obj, "getvalue"):
+            return file_obj.getvalue() or b""
+        if hasattr(file_obj, "seek"):
+            file_obj.seek(0)
+        return file_obj.read() or b""
+    except Exception:
+        return b""
+
+
+def add_to_queue(uploaded_files):
+    """Fold a new picker selection into the queue that survives across sessions.
+
+    A phone's file picker hands over only a few files at a time, so every pick is
+    kept until Process is pressed. Returns (added_count, skipped_notes).
+    """
+    queue = st.session_state.upload_queue
+    known = {(item["name"], item["size"]) for item in queue}
+    added = 0
+    skipped = []
+
+    for file_obj in uploaded_files or []:
+        name = getattr(file_obj, "name", f"receipt_{int(time.time())}")
+        data = read_uploaded_bytes(file_obj)
+        size = len(data)
+
+        if not data:
+            skipped.append(f"{name} (could not be read)")
+            continue
+        if (name, size) in known:
+            skipped.append(f"{name} (already in the queue)")
+            continue
+        if len(queue) >= MAX_QUEUE_FILES:
+            skipped.append(f"{name} (queue is full at {MAX_QUEUE_FILES})")
+            continue
+
+        queue.append({
+            "id": uuid.uuid4().hex,
+            "name": name,
+            "size": size,
+            "type": getattr(file_obj, "type", "") or "application/octet-stream",
+            "bytes": data,
+        })
+        known.add((name, size))
+        added += 1
+
+    return added, skipped
+
+
 def upload_to_drive(file_bytes, filename, mime_type):
     try:
         script_url = st.secrets["APPS_SCRIPT_URL"]
@@ -250,7 +398,7 @@ class ReceiptSchema(BaseModel):
 
 def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
     st.subheader("Upload Receipts")
-    
+
     paid_via = None
     staff_note = ""
     if staff_mode:
@@ -268,24 +416,56 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
             )
 
     uploaded_files = st.file_uploader(
-        "Drag & drop receipts here - pick as many as you like (10-20 in one go is fine)",
+        "Add receipts - pick a few at a time, they all add up in the queue below",
         type=["pdf", "png", "jpg", "jpeg"],
         accept_multiple_files=True,
         key=f"uploader_{st.session_state.uploader_key}"
     )
 
-    all_files = list(uploaded_files or [])
+    # Every pick is folded into the queue and the picker is then reset, so the
+    # next pick starts empty. That is what lets a phone picker capped at 3 files
+    # build a 20-receipt batch: 3 + 3 + 3 ... then one Process.
+    if uploaded_files:
+        added, skipped = add_to_queue(uploaded_files)
+        st.session_state.uploader_key += 1
+        if skipped:
+            st.session_state.queue_notice = "Not added: " + "; ".join(skipped)
+        elif added:
+            st.session_state.queue_notice = ""
+        st.rerun()
 
-    if all_files:
-        total_mb = sum(getattr(f, "size", 0) or 0 for f in all_files) / (1024 * 1024)
-        st.caption(f"📎 {len(all_files)} receipt(s) ready - {total_mb:.1f} MB before resizing")
+    queue = st.session_state.upload_queue
+
+    if st.session_state.queue_notice:
+        st.warning(st.session_state.queue_notice)
+
+    if queue:
+        total_mb = sum(item["size"] for item in queue) / (1024 * 1024)
+        st.caption(
+            f"📎 {len(queue)} receipt(s) in the queue - {total_mb:.1f} MB before resizing. "
+            "Keep adding, then press Process once."
+        )
+        with st.container(border=True):
+            for item in list(queue):
+                col_file, col_remove = st.columns([8, 1])
+                with col_file:
+                    st.markdown(f"`{item['name']}` · {item['size'] / (1024 * 1024):.1f} MB")
+                with col_remove:
+                    if st.button("✕", key=f"remove_{item['id']}", help="Remove this receipt from the queue"):
+                        st.session_state.upload_queue = [q for q in queue if q["id"] != item["id"]]
+                        st.rerun()
+        if st.button("🧹 Clear queue"):
+            st.session_state.upload_queue = []
+            st.session_state.batch_report = ""
+            st.session_state.queue_notice = ""
+            st.rerun()
 
     if st.session_state.batch_report:
         st.warning(st.session_state.batch_report)
 
-    if st.button("Process & Save to Cloud"):
-        if not all_files:
-            st.warning("Please upload at least one receipt first.")
+    if st.button("Process & Save to Cloud", disabled=not queue):
+        if not queue:
+            st.warning("Please add at least one receipt first.")
         else:
             try:
                 api_key = st.secrets["GEMINI_API_KEY"]
@@ -295,11 +475,13 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                 new_rows = []
                 duplicates_found = 0
                 failures = []
-                total_files = len(all_files)
+                unsaved_items = []
+                total_files = len(queue)
                 progress = st.progress(0.0, text="Getting ready...")
 
-                for position, file_obj in enumerate(all_files, start=1):
-                    original_name = getattr(file_obj, "name", f"receipt_{position}")
+                for position, item in enumerate(list(queue), start=1):
+                    original_name = item["name"]
+                    file_obj = QueuedReceipt(item["bytes"], item["name"], item["type"])
                     progress.progress(
                         (position - 1) / total_files,
                         text=f"Resizing & scanning {position} of {total_files}: {original_name}"
@@ -309,6 +491,7 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
 
                         if not comp_bytes:
                             failures.append(f"{original_name} (could not read the file)")
+                            unsaved_items.append(item)
                             continue
 
                         drive_link = upload_to_drive(comp_bytes, comp_name, comp_mime)
@@ -360,6 +543,7 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
 
                         if raw_pydantic_data is None:
                             failures.append(f"{original_name} (no data returned)")
+                            unsaved_items.append(item)
                             continue
 
                         ai_notes = raw_pydantic_data.get("Purpose_Notes", "")
@@ -402,6 +586,7 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                     except Exception as e:
                         # One bad receipt must not throw away the rest of the batch.
                         failures.append(f"{original_name} ({e})")
+                        unsaved_items.append(item)
 
                     finally:
                         progress.progress(
@@ -417,6 +602,9 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                     updated_df = pd.concat([target_df, new_data_df], ignore_index=True)
                     conn.update(worksheet=target_sheet, data=updated_df)
 
+                    # Saved receipts leave the queue; anything that failed stays
+                    # there so it can be retried without re-picking everything.
+                    st.session_state.upload_queue = unsaved_items
                     st.session_state.uploader_key += 1
                     st.cache_data.clear()
 
@@ -425,7 +613,8 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
 
                     if failures:
                         st.session_state.batch_report = (
-                            f"Saved {len(new_rows)} of {total_files} receipt(s). Not saved: " + "; ".join(failures)
+                            f"Saved {len(new_rows)} of {total_files} receipt(s). "
+                            f"Kept in the queue to retry: " + "; ".join(failures)
                         )
                     else:
                         st.session_state.batch_report = ""
@@ -437,8 +626,10 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                     st.rerun()
 
                 elif failures:
+                    st.session_state.upload_queue = unsaved_items
                     st.session_state.batch_report = (
-                        f"Nothing saved. None of the {total_files} receipt(s) could be processed: " + "; ".join(failures)
+                        f"Nothing saved. None of the {total_files} receipt(s) could be processed; "
+                        f"they are still in the queue: " + "; ".join(failures)
                     )
                     st.rerun()
 
