@@ -1,4 +1,5 @@
 import base64
+import os
 import requests
 import json
 import time
@@ -61,10 +62,8 @@ if "user_info" not in st.session_state:
     st.session_state.user_info = {}
 if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
-if "camera_key" not in st.session_state:
-    st.session_state.camera_key = 0
-if "camera_receipts" not in st.session_state:
-    st.session_state.camera_receipts = []
+if "batch_report" not in st.session_state:
+    st.session_state.batch_report = ""
 
 staff_directory = get_staff_directory()
 
@@ -110,7 +109,7 @@ with col_lock:
     if st.button("🔒 Lock", width="stretch"):
         st.session_state.role = None
         st.session_state.user_info = {}
-        st.session_state.camera_receipts = []
+        st.session_state.batch_report = ""
         st.session_state.pop("last_staff_batch", None)
         st.rerun()
 
@@ -131,14 +130,24 @@ def load_ledger(sheet_target=0):
     except Exception:
         return pd.DataFrame(columns=COLUMNS)
 
+MAX_IMAGE_EDGE = 1600            # long edge in pixels after resizing
+TARGET_IMAGE_BYTES = 900 * 1024   # aim for about 0.9 MB per receipt
+MIN_IMAGE_QUALITY = 45
+
 def compress_file(file_obj):
+    """Resize and compress an uploaded receipt before it is stored or scanned.
+
+    Phone photos are large (often 3-8 MB each). Downscaling to MAX_IMAGE_EDGE and
+    re-encoding as JPEG keeps a batch of 10-20 receipts small enough to upload,
+    store and send to the model without choking. PDFs pass through untouched.
+    """
     if hasattr(file_obj, "seek"):
         file_obj.seek(0)
-        
+
     file_bytes = file_obj.read()
-    mime_type = getattr(file_obj, "type", "image/jpeg")
+    mime_type = getattr(file_obj, "type", "image/jpeg") or "image/jpeg"
     filename = getattr(file_obj, "name", f"receipt_{int(time.time())}.jpg")
-    
+
     if not file_bytes:
         return b"", mime_type, filename
 
@@ -146,16 +155,32 @@ def compress_file(file_obj):
         try:
             img = Image.open(io.BytesIO(file_bytes))
             img = ImageOps.exif_transpose(img)
-            img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             if img.mode != "RGB":
                 img = img.convert("RGB")
-            buffer = io.BytesIO()
-            img.save(buffer, format="JPEG", quality=75, optimize=True)
-            return buffer.getvalue(), "image/jpeg", filename
+
+            edge = MAX_IMAGE_EDGE
+            quality = 75
+            best_bytes = b""
+            for _ in range(4):
+                frame = img.copy()
+                frame.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                buffer = io.BytesIO()
+                frame.save(buffer, format="JPEG", quality=quality, optimize=True)
+                candidate = buffer.getvalue()
+                if not best_bytes or len(candidate) < len(best_bytes):
+                    best_bytes = candidate
+                if len(candidate) <= TARGET_IMAGE_BYTES or quality <= MIN_IMAGE_QUALITY:
+                    break
+                quality = max(MIN_IMAGE_QUALITY, quality - 15)
+                edge = max(1000, int(edge * 0.8))
+
+            if best_bytes:
+                return best_bytes, "image/jpeg", os.path.splitext(filename)[0] + ".jpg"
         except Exception:
             pass
-            
+
     return file_bytes, mime_type, filename
+
 
 def upload_to_drive(file_bytes, filename, mime_type):
     try:
@@ -224,7 +249,7 @@ class ReceiptSchema(BaseModel):
     Status: str
 
 def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
-    st.subheader("Upload or Snap Receipts")
+    st.subheader("Upload Receipts")
     
     paid_via = None
     staff_note = ""
@@ -242,52 +267,52 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                 placeholder="e.g., Grab to client meeting, event props"
             )
 
-    col_up, col_cam = st.columns(2)
-    with col_up:
-        uploaded_files = st.file_uploader(
-            "Drag & drop files here", 
-            type=["pdf", "png", "jpg", "jpeg"], 
-            accept_multiple_files=True,
-            key=f"uploader_{st.session_state.uploader_key}"
-        )
-        
-    with col_cam:
-        captured_image = st.camera_input("Take a photo", key=f"cam_{st.session_state.camera_key}")
-        if captured_image is not None:
-            st.session_state.camera_receipts.append(captured_image)
-            st.session_state.camera_key += 1
-            st.rerun()
+    uploaded_files = st.file_uploader(
+        "Drag & drop receipts here - pick as many as you like (10-20 in one go is fine)",
+        type=["pdf", "png", "jpg", "jpeg"],
+        accept_multiple_files=True,
+        key=f"uploader_{st.session_state.uploader_key}"
+    )
 
-    if st.session_state.camera_receipts:
-        st.info(f"📸 {len(st.session_state.camera_receipts)} photo(s) sitting in your camera queue.")
-        if st.button("Clear Camera Queue"):
-            st.session_state.camera_receipts = []
-            st.rerun()
-            
-    all_files = (uploaded_files or []) + st.session_state.camera_receipts
-    
+    all_files = list(uploaded_files or [])
+
+    if all_files:
+        total_mb = sum(getattr(f, "size", 0) or 0 for f in all_files) / (1024 * 1024)
+        st.caption(f"📎 {len(all_files)} receipt(s) ready - {total_mb:.1f} MB before resizing")
+
+    if st.session_state.batch_report:
+        st.warning(st.session_state.batch_report)
+
     if st.button("Process & Save to Cloud"):
         if not all_files:
-            st.warning("Please upload a receipt or take a photo first.")
+            st.warning("Please upload at least one receipt first.")
         else:
             try:
                 api_key = st.secrets["GEMINI_API_KEY"]
                 client = genai.Client(api_key=api_key)
                 target_df = load_ledger(target_sheet)
-                
+
                 new_rows = []
                 duplicates_found = 0
-                
-                for file_obj in all_files:
-                    comp_bytes, comp_mime, comp_name = compress_file(file_obj)
-                    
-                    if not comp_bytes:
-                        st.error(f"⚠️ Could not read image data for {comp_name}. Please re-upload or retake the photo.")
-                        continue
-                    
-                    with st.spinner(f"Uploading & Scanning {comp_name}..."):
+                failures = []
+                total_files = len(all_files)
+                progress = st.progress(0.0, text="Getting ready...")
+
+                for position, file_obj in enumerate(all_files, start=1):
+                    original_name = getattr(file_obj, "name", f"receipt_{position}")
+                    progress.progress(
+                        (position - 1) / total_files,
+                        text=f"Resizing & scanning {position} of {total_files}: {original_name}"
+                    )
+                    try:
+                        comp_bytes, comp_mime, comp_name = compress_file(file_obj)
+
+                        if not comp_bytes:
+                            failures.append(f"{original_name} (could not read the file)")
+                            continue
+
                         drive_link = upload_to_drive(comp_bytes, comp_name, comp_mime)
-                        
+
                         prompt = """
                         Parse this receipt into JSON strictly following Singapore IRAS guidelines:
                         Rules:
@@ -306,8 +331,8 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                         11. Purpose_Notes: Brief business purpose
                         12. Status: "Unreviewed"
                         """
-                        
                         max_retries = 3
+                        raw_pydantic_data = None
                         for attempt in range(max_retries):
                             try:
                                 response = client.models.generate_content(
@@ -319,81 +344,109 @@ def render_smartscan(target_sheet, staff_mode=False, staff_label=""):
                                         temperature=0.1
                                     )
                                 )
-                                
+
                                 raw_pydantic_data = json.loads(response.text)
-                                
-                                ai_notes = raw_pydantic_data.get("Purpose_Notes", "")
-                                if staff_mode:
-                                    note_parts = [f"[{staff_label}]"]
-                                    if staff_note.strip():
-                                        note_parts.append(staff_note.strip())
-                                    if ai_notes:
-                                        note_parts.append(ai_notes)
-                                    final_notes = " - ".join(note_parts)
-                                    final_payment = paid_via
-                                    final_status = "Pending Review"
-                                else:
-                                    final_notes = ai_notes
-                                    final_payment = raw_pydantic_data.get("Payment_Method", "")
-                                    final_status = raw_pydantic_data.get("Status", "Unreviewed")
-                                
-                                extracted_data = {
-                                    "Date": raw_pydantic_data.get("Date", ""),
-                                    "Merchant": raw_pydantic_data.get("Merchant", ""),
-                                    "Original Currency": raw_pydantic_data.get("Original_Currency", ""),
-                                    "Original Amount": raw_pydantic_data.get("Original_Amount", 0.0),
-                                    "Exchange Rate": raw_pydantic_data.get("Exchange_Rate", 1.0),
-                                    "Amount (SGD)": raw_pydantic_data.get("Amount_SGD", 0.0),
-                                    "GST Amt (SGD)": raw_pydantic_data.get("GST_Amt_SGD", 0.0),
-                                    "GST Rate": raw_pydantic_data.get("GST_Rate", ""),
-                                    "Category": raw_pydantic_data.get("Category", ""),
-                                    "Payment Method": final_payment,
-                                    "Purpose/Notes": final_notes,
-                                    "Status": final_status,
-                                    "Receipt Link": drive_link
-                                }
-                                
-                                if is_duplicate_record(extracted_data, target_df, new_rows):
-                                    extracted_data["Status"] = "Potential Duplicate"
-                                    duplicates_found += 1
-                                
-                                new_rows.append(extracted_data)
-                                break 
-                                
+                                break
+
                             except Exception as e:
                                 err_msg = str(e)
                                 if ("429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg) and attempt < max_retries - 1:
-                                    st.toast("⏳ Quota rate limit reached. Pausing 17s...", icon="⏱️")
+                                    st.toast("Quota rate limit reached. Pausing 17s...", icon="⏱️")
                                     time.sleep(17)
                                 elif "503" in err_msg and attempt < max_retries - 1:
                                     time.sleep(3)
                                 else:
                                     raise e
 
-                    time.sleep(2)
-                
+                        if raw_pydantic_data is None:
+                            failures.append(f"{original_name} (no data returned)")
+                            continue
+
+                        ai_notes = raw_pydantic_data.get("Purpose_Notes", "")
+                        if staff_mode:
+                            note_parts = [f"[{staff_label}]"]
+                            if staff_note.strip():
+                                note_parts.append(staff_note.strip())
+                            if ai_notes:
+                                note_parts.append(ai_notes)
+                            final_notes = " - ".join(note_parts)
+                            final_payment = paid_via
+                            final_status = "Pending Review"
+                        else:
+                            final_notes = ai_notes
+                            final_payment = raw_pydantic_data.get("Payment_Method", "")
+                            final_status = raw_pydantic_data.get("Status", "Unreviewed")
+
+                        extracted_data = {
+                            "Date": raw_pydantic_data.get("Date", ""),
+                            "Merchant": raw_pydantic_data.get("Merchant", ""),
+                            "Original Currency": raw_pydantic_data.get("Original_Currency", ""),
+                            "Original Amount": raw_pydantic_data.get("Original_Amount", 0.0),
+                            "Exchange Rate": raw_pydantic_data.get("Exchange_Rate", 1.0),
+                            "Amount (SGD)": raw_pydantic_data.get("Amount_SGD", 0.0),
+                            "GST Amt (SGD)": raw_pydantic_data.get("GST_Amt_SGD", 0.0),
+                            "GST Rate": raw_pydantic_data.get("GST_Rate", ""),
+                            "Category": raw_pydantic_data.get("Category", ""),
+                            "Payment Method": final_payment,
+                            "Purpose/Notes": final_notes,
+                            "Status": final_status,
+                            "Receipt Link": drive_link
+                        }
+
+                        if is_duplicate_record(extracted_data, target_df, new_rows):
+                            extracted_data["Status"] = "Potential Duplicate"
+                            duplicates_found += 1
+
+                        new_rows.append(extracted_data)
+
+                    except Exception as e:
+                        # One bad receipt must not throw away the rest of the batch.
+                        failures.append(f"{original_name} ({e})")
+
+                    finally:
+                        progress.progress(
+                            position / total_files,
+                            text=f"Scanned {position} of {total_files}"
+                        )
+                        time.sleep(2)
+
+                progress.empty()
+
                 if new_rows:
                     new_data_df = pd.DataFrame(new_rows)
                     updated_df = pd.concat([target_df, new_data_df], ignore_index=True)
                     conn.update(worksheet=target_sheet, data=updated_df)
-                    
+
                     st.session_state.uploader_key += 1
-                    st.session_state.camera_receipts = []
                     st.cache_data.clear()
-                    
+
                     if staff_mode:
                         st.session_state["last_staff_batch"] = new_rows
-                    
+
+                    if failures:
+                        st.session_state.batch_report = (
+                            f"Saved {len(new_rows)} of {total_files} receipt(s). Not saved: " + "; ".join(failures)
+                        )
+                    else:
+                        st.session_state.batch_report = ""
+
                     if duplicates_found > 0:
                         st.toast(f"⚠️ Saved! {duplicates_found} potential duplicate(s) flagged.", icon="⚠️")
                     else:
                         st.toast("✅ Successfully synced to Cloud!", icon="✅")
                     st.rerun()
 
+                elif failures:
+                    st.session_state.batch_report = (
+                        f"Nothing saved. None of the {total_files} receipt(s) could be processed: " + "; ".join(failures)
+                    )
+                    st.rerun()
+
             except KeyError:
                 st.error("🚨 Missing Cloud Secret. Please configure your App Secrets.")
             except Exception as e:
                 st.error(f"Error processing: {e}")
+
 
     if staff_mode and "last_staff_batch" in st.session_state and st.session_state["last_staff_batch"]:
         st.success("✅ Just submitted:")
